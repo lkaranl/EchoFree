@@ -6,60 +6,133 @@ class EchoFreeApp {
   constructor() {
     this.mainWindow = null;
     this.primaryDisplay = null;
+    this.physicalPrimaryDisplay = null;
+    this.allDisplays = [];
+    this.monitoringInterval = null;
   }
 
   async init() {
     await app.whenReady();
-    this.setupDisplay();
+    await this.setupDisplay();
     this.createWindow();
     this.setupEventHandlers();
   }
 
-  setupDisplay() {
-    // Detecta a tela principal
+  async setupDisplay() {
+    // Detecta todas as telas
+    this.allDisplays = screen.getAllDisplays();
     this.primaryDisplay = screen.getPrimaryDisplay();
     
-    // Para Linux, também verifica displays usando xrandr/wlr-randr
-    this.detectLinuxPrimaryDisplay();
+    // Identifica a tela física principal (integrada vs externa)
+    await this.identifyPhysicalPrimaryDisplay();
     
-    console.log('Tela principal detectada:', this.primaryDisplay.bounds);
+    console.log('Todas as telas:', this.allDisplays.map(d => ({ 
+      id: d.id, 
+      bounds: d.bounds, 
+      internal: d.internal,
+      label: d.label 
+    })));
+    console.log('Tela física principal escolhida:', this.physicalPrimaryDisplay?.label || 'Electron primary');
   }
 
-  detectLinuxPrimaryDisplay() {
-    // Detecta se está usando Xorg ou Wayland
-    const sessionType = process.env.XDG_SESSION_TYPE;
-    const waylandDisplay = process.env.WAYLAND_DISPLAY;
+  async identifyPhysicalPrimaryDisplay() {
+    // Primeiro, tenta identificar pela propriedade internal do Electron
+    const internalDisplay = this.allDisplays.find(d => d.internal === true);
+    if (internalDisplay) {
+      this.physicalPrimaryDisplay = internalDisplay;
+      console.log('Tela integrada (interna) encontrada:', internalDisplay.label);
+      return;
+    }
+
+    // Se não encontrou, usa detecção via sistema Linux
+    return new Promise((resolve) => {
+      const sessionType = process.env.XDG_SESSION_TYPE;
+      const waylandDisplay = process.env.WAYLAND_DISPLAY;
+      
+      if (waylandDisplay || sessionType === 'wayland') {
+        // Wayland - usa wlr-randr
+        exec('wlr-randr', (error, stdout) => {
+          if (!error) {
+            this.parseWaylandDisplays(stdout);
+          }
+          // Fallback para tela primary do Electron
+          if (!this.physicalPrimaryDisplay) {
+            this.physicalPrimaryDisplay = this.primaryDisplay;
+          }
+          resolve();
+        });
+      } else {
+        // Xorg - usa xrandr detalhado
+        exec('xrandr --verbose', (error, stdout) => {
+          if (!error) {
+            this.parseXorgDisplays(stdout);
+          }
+          // Fallback para tela primary do Electron
+          if (!this.physicalPrimaryDisplay) {
+            this.physicalPrimaryDisplay = this.primaryDisplay;
+          }
+          resolve();
+        });
+      }
+    });
+  }
+
+  parseXorgDisplays(xrandrOutput) {
+    const lines = xrandrOutput.split('\n');
     
-    if (waylandDisplay || sessionType === 'wayland') {
-      // Wayland - usa wlr-randr se disponível
-      exec('wlr-randr', (error, stdout) => {
-        if (!error) {
-          const primaryMatch = stdout.match(/^([^\s]+).*primary/m);
-          if (primaryMatch) {
-            console.log('Display principal Wayland:', primaryMatch[1]);
+    for (const line of lines) {
+      // Procura por displays conectados
+      const displayMatch = line.match(/^([A-Za-z0-9-]+) connected/);
+      if (displayMatch) {
+        const displayName = displayMatch[1];
+        const isPrimary = line.includes('primary');
+        const isBuiltIn = displayName.match(/^(eDP|LVDS|DSI)/i); // Telas integradas
+        
+        console.log(`Display ${displayName}: primary=${isPrimary}, builtin=${!!isBuiltIn}`);
+        
+        // Prefere tela integrada (laptop) como principal
+        if (isBuiltIn) {
+          const electronDisplay = this.allDisplays.find(d => d.label === displayName);
+          if (electronDisplay) {
+            this.physicalPrimaryDisplay = electronDisplay;
+            console.log(`Usando tela integrada: ${displayName}`);
+            return;
           }
         }
-      });
-    } else {
-      // Xorg - usa xrandr
-      exec('xrandr --query', (error, stdout) => {
-        if (!error) {
-          const primaryMatch = stdout.match(/^([^\s]+) connected primary/m);
-          if (primaryMatch) {
-            console.log('Display principal Xorg:', primaryMatch[1]);
+      }
+    }
+  }
+
+  parseWaylandDisplays(wlrOutput) {
+    const lines = wlrOutput.split('\n');
+    
+    for (const line of lines) {
+      const displayMatch = line.match(/^([^\s]+)/);
+      if (displayMatch && line.includes('Enabled')) {
+        const displayName = displayMatch[1];
+        const isBuiltIn = displayName.match(/^(eDP|LVDS|DSI)/i);
+        
+        if (isBuiltIn) {
+          const electronDisplay = this.allDisplays.find(d => d.label === displayName);
+          if (electronDisplay) {
+            this.physicalPrimaryDisplay = electronDisplay;
+            console.log(`Usando tela integrada Wayland: ${displayName}`);
+            return;
           }
         }
-      });
+      }
     }
   }
 
   createWindow() {
-    // Cria janela apenas na tela principal
+    const targetDisplay = this.physicalPrimaryDisplay || this.primaryDisplay;
+    
+    // Cria janela APENAS na tela principal física
     this.mainWindow = new BrowserWindow({
       width: 800,
       height: 600,
-      x: this.primaryDisplay.bounds.x + 100,
-      y: this.primaryDisplay.bounds.y + 100,
+      x: targetDisplay.bounds.x + 100,
+      y: targetDisplay.bounds.y + 100,
       webPreferences: {
         nodeIntegration: false,
         contextIsolation: true,
@@ -72,19 +145,36 @@ class EchoFreeApp {
       maximizable: true,
       closable: true,
       alwaysOnTop: false,
-      skipTaskbar: false
+      skipTaskbar: false,
+      // Força a janela a ficar APENAS na tela escolhida
+      show: false // Não mostra ainda
     });
 
     this.mainWindow.loadFile('renderer/index.html');
 
-    // Previne que a janela apareça em outras telas
+    // Quando carregar, força posição e mostra apenas na tela principal
+    this.mainWindow.once('ready-to-show', () => {
+      this.forceWindowOnPrimaryDisplayOnly();
+      this.mainWindow.show();
+    });
+
+    // Monitora movimentos e força volta à tela principal
     this.mainWindow.on('move', () => {
-      this.ensureWindowOnPrimaryDisplay();
+      this.forceWindowOnPrimaryDisplayOnly();
+    });
+
+    // Monitora redimensionamento para evitar "vazamento" para outras telas
+    this.mainWindow.on('resize', () => {
+      this.forceWindowOnPrimaryDisplayOnly();
     });
 
     this.mainWindow.on('closed', () => {
       this.mainWindow = null;
+      this.stopMonitoring();
     });
+
+    // Inicia monitoramento contínuo
+    this.startDisplayMonitoring();
 
     // DevTools em modo desenvolvimento
     if (process.argv.includes('--dev')) {
@@ -92,47 +182,86 @@ class EchoFreeApp {
     }
   }
 
-  ensureWindowOnPrimaryDisplay() {
+  startDisplayMonitoring() {
+    // Monitora mudanças a cada 1 segundo para garantir que a janela fique APENAS na tela principal
+    this.monitoringInterval = setInterval(() => {
+      this.forceWindowOnPrimaryDisplayOnly();
+    }, 1000);
+  }
+
+  stopMonitoring() {
+    if (this.monitoringInterval) {
+      clearInterval(this.monitoringInterval);
+      this.monitoringInterval = null;
+    }
+  }
+
+  forceWindowOnPrimaryDisplayOnly() {
+    if (!this.mainWindow) return;
+
+    const targetDisplay = this.physicalPrimaryDisplay || this.primaryDisplay;
+    const windowBounds = this.mainWindow.getBounds();
+    
+    // Verifica se a janela está COMPLETAMENTE dentro da tela principal
+    const isFullyOnTargetDisplay = (
+      windowBounds.x >= targetDisplay.bounds.x &&
+      windowBounds.y >= targetDisplay.bounds.y &&
+      windowBounds.x + windowBounds.width <= targetDisplay.bounds.x + targetDisplay.bounds.width &&
+      windowBounds.y + windowBounds.height <= targetDisplay.bounds.y + targetDisplay.bounds.height
+    );
+
+    if (!isFullyOnTargetDisplay) {
+      // Força a janela a ficar completamente dentro da tela principal
+      const newX = Math.max(targetDisplay.bounds.x, Math.min(
+        windowBounds.x, 
+        targetDisplay.bounds.x + targetDisplay.bounds.width - windowBounds.width
+      ));
+      
+      const newY = Math.max(targetDisplay.bounds.y, Math.min(
+        windowBounds.y,
+        targetDisplay.bounds.y + targetDisplay.bounds.height - windowBounds.height
+      ));
+
+      this.mainWindow.setPosition(newX, newY);
+      
+      // Log apenas quando realmente move
+      console.log(`Forçando janela para tela principal: ${targetDisplay.label || 'primary'}`);
+    }
+
+    // Força a janela a não ultrapassar os limites da tela principal
+    this.constrainWindowToDisplay(targetDisplay);
+  }
+
+  constrainWindowToDisplay(display) {
     if (!this.mainWindow) return;
 
     const windowBounds = this.mainWindow.getBounds();
-    const displays = screen.getAllDisplays();
-    
-    // Verifica se a janela está na tela principal
-    let isOnPrimaryDisplay = false;
-    
-    const primary = screen.getPrimaryDisplay();
-    if (windowBounds.x >= primary.bounds.x && 
-        windowBounds.x < primary.bounds.x + primary.bounds.width &&
-        windowBounds.y >= primary.bounds.y && 
-        windowBounds.y < primary.bounds.y + primary.bounds.height) {
-      isOnPrimaryDisplay = true;
-    }
+    const maxWidth = display.bounds.width - 100; // margem de segurança
+    const maxHeight = display.bounds.height - 100;
 
-    // Se não estiver na tela principal, move de volta
-    if (!isOnPrimaryDisplay) {
-      this.mainWindow.setPosition(
-        primary.bounds.x + 100,
-        primary.bounds.y + 100
+    if (windowBounds.width > maxWidth || windowBounds.height > maxHeight) {
+      this.mainWindow.setSize(
+        Math.min(windowBounds.width, maxWidth),
+        Math.min(windowBounds.height, maxHeight)
       );
     }
   }
 
   setupEventHandlers() {
     // Monitora mudanças de display
-    screen.on('display-added', () => {
-      this.setupDisplay();
-      this.ensureWindowOnPrimaryDisplay();
+    screen.on('display-added', async () => {
+      await this.setupDisplay();
+      this.forceWindowOnPrimaryDisplayOnly();
     });
 
-    screen.on('display-removed', () => {
-      this.setupDisplay();
-      this.ensureWindowOnPrimaryDisplay();
+    screen.on('display-removed', async () => {
+      await this.setupDisplay();
+      this.forceWindowOnPrimaryDisplayOnly();
     });
 
-    screen.on('display-metrics-changed', () => {
-      this.setupDisplay();
-      this.ensureWindowOnPrimaryDisplay();
+    screen.on('display-metrics-changed', async () => {
+      await this.setupDisplay();
+      this.forceWindowOnPrimaryDisplayOnly();
     });
 
     // Handler IPC para comunicação com renderer
